@@ -1,11 +1,11 @@
-import asyncio, logging, random, re, time
+import asyncio, logging, os, random, re, time
 import aiohttp
 import config as C
 
 log = logging.getLogger("proxy")
 POOL: list[dict] = []
 _lock = asyncio.Lock()
-CURRENT = {"ip": None, "city": None, "cc": None}
+CURRENT = {"url": None, "ip": None, "city": None, "cc": None}
 DEAD_SRC: dict[str, float] = {}
 
 SOURCES = [
@@ -15,37 +15,62 @@ SOURCES = [
     "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/http.txt",
     "https://raw.githubusercontent.com/clarketm/proxy-list/master/proxy-list-raw.txt",
     "https://raw.githubusercontent.com/ShiftyTR/Proxy-List/master/http.txt",
+    "https://raw.githubusercontent.com/hookzof/socks5_list/master/proxy.txt",
     "https://raw.githubusercontent.com/roosterkid/openproxylist/main/HTTPS_RAW.txt",
     "https://raw.githubusercontent.com/zevtyardt/proxy-list/main/http.txt",
     "https://raw.githubusercontent.com/proxy4parsing/proxy-list/main/http.txt",
     "https://raw.githubusercontent.com/mmpx12/proxy-list/master/http.txt",
+    "https://raw.githubusercontent.com/sunny9577/proxy-scraper/master/proxies.txt",
 ]
-GEO_OK = {"US","GB","CA"}
+GEO_OK = {"US", "GB", "CA"}
 IPPORT = re.compile(r"(\d{1,3}(?:\.\d{1,3}){3}):(\d{2,5})")
 
-def healthy(): return [p for p in POOL if p["fails"] < 2]
+def env_proxy() -> str | None:
+    val = (os.getenv("TELEGRAM_PROXY") or "").strip()
+    return val or None
+
+def healthy():
+    return [p for p in POOL if p["fails"] < 2]
 
 def pick():
+    if env_proxy():
+        return env_proxy()
     pool = healthy()
-    if not pool: return None
+    if not pool:
+        return None
     p = random.choice(pool)
-    CURRENT.update(ip=p["ip"], city=p["city"], cc=p["cc"])
+    CURRENT.update(url=p["url"], ip=p["ip"], city=p["city"], cc=p["cc"])
     return p["url"]
 
-def stable(): 
+def stable():
+    if env_proxy():
+        return env_proxy()
     pool = healthy()
-    return random.choice(pool)["url"] if pool else None
+    if not pool:
+        return None
+    p = random.choice(pool)
+    CURRENT.update(url=p["url"], ip=p["ip"], city=p["city"], cc=p["cc"])
+    return p["url"]
 
 def fail(url):
-    for p in POOL:
-        if p["url"] == url: p["fails"] += 1
+    if not url:
+        return
+    for p in list(POOL):
+        if p["url"] == url:
+            p["fails"] += 1
+            if p["fails"] >= 2 and p in POOL:
+                POOL.remove(p)
 
 def show():
-    return f'{CURRENT["ip"]} • {CURRENT["city"]}, {CURRENT["cc"]}' if CURRENT["ip"] else "—"
+    if env_proxy():
+        return f"ENV • {env_proxy()}"
+    if not CURRENT["ip"]:
+        return "—"
+    return f'{CURRENT["ip"]} • {CURRENT["city"]}, {CURRENT["cc"]}'
 
 async def _fetch(sess, url):
     try:
-        async with sess.get(url, timeout=15) as r:
+        async with sess.get(url, timeout=18) as r:
             if r.status != 200:
                 DEAD_SRC[url] = time.time() + 3600
                 return set()
@@ -57,19 +82,19 @@ async def _fetch(sess, url):
 async def _check(sess, ip, port):
     url = f"http://{ip}:{port}"
     try:
-        async with sess.get(f"{C.STRIPE}/balance", proxy=url, timeout=10) as r:
-            if r.status not in (200, 401): return None
-    except Exception: return None
-    cc, city = "?", "?"
-    try:
         async with sess.get("http://ip-api.com/json", proxy=url, timeout=8) as r:
+            if r.status != 200:
+                return None
             j = await r.json(content_type=None)
-        cc = j.get("countryCode") or "?"
-        city = j.get("city") or "?"
-    except Exception: pass
-    if cc not in GEO_OK: return None
-    return {"url": url, "ip": ip, "port": port, "cc": cc, "city": city,
-            "fails": 0, "ts": time.time()}
+    except Exception:
+        return None
+    if j.get("countryCode") not in GEO_OK:
+        return None
+    return {
+        "url": url, "ip": ip, "port": port,
+        "cc": j.get("countryCode"), "city": j.get("city") or "?",
+        "fails": 0, "ts": time.time(),
+    }
 
 async def refill(limit=90):
     async with _lock:
@@ -78,7 +103,7 @@ async def refill(limit=90):
         random.shuffle(srcs)
         raw = set()
         async with aiohttp.ClientSession() as s:
-            for r in await asyncio.gather(*(_fetch(s, u) for u in srcs[:6])):
+            for r in await asyncio.gather(*(_fetch(s, u) for u in srcs[:8])):
                 raw |= r
             cand = [f"{i}:{p}" for i, p in raw if f"http://{i}:{p}" not in have]
             random.shuffle(cand)
@@ -87,16 +112,20 @@ async def refill(limit=90):
         add = 0
         for p in got:
             if p and p["url"] not in have:
-                POOL.append(p); add += 1
-        if len(POOL) > C.PROXY_CAP: POOL[:] = POOL[:C.PROXY_CAP]
+                POOL.append(p)
+                add += 1
+        if len(POOL) > C.PROXY_CAP:
+            POOL[:] = POOL[:C.PROXY_CAP]
         log.info("proxy +%d/%d pool=%d", add, len(cand), len(POOL))
         return add
 
 async def ensure():
-    for _ in range(4):
-        if healthy(): return len(healthy())
-        await refill(90)
-        await asyncio.sleep(1)
+    if env_proxy():
+        return 1
+    for _ in range(3):
+        if healthy():
+            return len(healthy())
+        await refill(100)
     return len(healthy())
 
 async def health_loop():
@@ -110,25 +139,32 @@ async def health_loop():
                 for old, new in zip(pool, got):
                     if new is None:
                         old["fails"] += 1
-                        if old["fails"] >= 2 and old in POOL: POOL.remove(old)
+                        if old["fails"] >= 2 and old in POOL:
+                            POOL.remove(old)
                     else:
                         old["fails"] = 0
-            if len(healthy()) < C.PROXY_MIN: await refill(90)
+            if not env_proxy() and len(healthy()) < C.PROXY_MIN:
+                await refill(100)
         except Exception as e:
             log.warning("proxy health: %s", e)
 
-async def rotate_loop(cb=None):
+async def rotate_loop(on_rotate=None):
     while True:
         await asyncio.sleep(C.PROXY_ROTATE + random.randint(0, 600))
         try:
-            POOL.clear(); CURRENT.update(ip=None, city=None, cc=None)
-            await refill(130)
-            if cb:
-                try: await cb()
-                except Exception: pass
+            log.info("weekly rotate")
+            POOL.clear()
+            CURRENT.update(url=None, ip=None, city=None, cc=None)
+            await refill(140)
+            if on_rotate:
+                try:
+                    await on_rotate()
+                except Exception as e:
+                    log.warning("rotate cb: %s", e)
         except Exception as e:
             log.warning("rotate: %s", e)
 
 async def force_rotate():
-    POOL.clear(); CURRENT.update(ip=None, city=None, cc=None)
-    return await refill(130)
+    POOL.clear()
+    CURRENT.update(url=None, ip=None, city=None, cc=None)
+    return await refill(140)
